@@ -1,3 +1,4 @@
+import time
 from datetime import datetime
 from pathlib import Path
 from threading import RLock
@@ -103,6 +104,17 @@ NUMERIC_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _is_file_lock(exc: BaseException) -> bool:
+    """Windows 上另一个进程还占着 duckdb 文件。"""
+    text: str = str(exc).lower()
+    return (
+        "另一个程序正在使用此文件" in str(exc)
+        or "already open" in text
+        or "being used by another process" in text
+        or "used by another process" in text
+    )
+
+
 def select_columns(table: str) -> str:
     """SELECT 列表：DECIMAL 列在 SQL 里 CAST 回 DOUBLE，其余列原样。
 
@@ -127,9 +139,20 @@ class DuckdbDatabase(BaseDatabase):
         filename: str | Path = database or SETTINGS["database.database"] or "database.duckdb"
         self.path: Path = get_file_path(str(filename))
         self.lock: RLock = RLock()
-        self.conn: duckdb.DuckDBPyConnection = duckdb.connect(str(self.path))
+        self.conn: duckdb.DuckDBPyConnection | None = self._connect()
 
         self._init_tables()
+
+    def _connect(self) -> duckdb.DuckDBPyConnection:
+        """打开库文件。上一个交易端刚退出时，Windows 可能还没放开文件，稍等再试。"""
+        deadline: float = time.monotonic() + 5.0
+        while True:
+            try:
+                return duckdb.connect(str(self.path))
+            except duckdb.IOException as exc:
+                if not _is_file_lock(exc) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.25)
 
     def _init_tables(self) -> None:
         """Create tables if they do not exist."""
@@ -639,9 +662,13 @@ class DuckdbDatabase(BaseDatabase):
             )
 
     def close(self) -> None:
-        """Close database connection."""
+        """关掉连接，马上放开库文件。关窗后立刻再开，不再撞上文件占用。"""
         with self.lock:
-            self.conn.close()
+            conn: duckdb.DuckDBPyConnection | None = self.conn
+            self.conn = None
+            if conn is None:
+                return
+            conn.close()
 
     def _register_and_write_bar(
         self,
